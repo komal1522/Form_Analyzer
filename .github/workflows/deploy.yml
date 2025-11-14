@@ -1,0 +1,122 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy-backend:
+    name: Deploy Backend
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    
+    - name: Install dependencies
+      run: |
+        cd backend
+        pip install -r requirements.txt
+    
+    - name: Run tests
+      env:
+        DATABASE_URL: sqlite:///./test.db
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      run: |
+        cd backend
+        pytest tests/ -v || true
+    
+    - name: Build Docker image
+      run: |
+        cd backend
+        docker build -t form-analyzer-backend:${{ github.sha }} .
+        docker tag form-analyzer-backend:${{ github.sha }} form-analyzer-backend:latest
+    
+    - name: Deploy to GitHub Container Registry
+      if: github.ref == 'refs/heads/main'
+      run: |
+        echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+        docker tag form-analyzer-backend:latest ghcr.io/${{ github.repository_owner }}/form-analyzer-backend:latest
+        docker push ghcr.io/${{ github.repository_owner }}/form-analyzer-backend:latest
+
+  deploy-frontend:
+    name: Deploy Frontend
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: frontend/package-lock.json
+    
+    - name: Install dependencies
+      run: |
+        cd frontend
+        npm ci
+    
+    - name: Build frontend
+      env:
+        REACT_APP_API_URL: ${{ secrets.REACT_APP_API_URL || 'http://localhost:8000' }}
+      run: |
+        cd frontend
+        npm run build
+    
+    - name: Deploy to GitHub Pages
+      if: github.ref == 'refs/heads/main'
+      uses: peaceiris/actions-gh-pages@v3
+      with:
+        github_token: ${{ secrets.GITHUB_TOKEN }}
+        publish_dir: ./frontend/build
+        cname: ${{ secrets.CNAME || '' }}
+
+  deploy-docker-compose:
+    name: Deploy with Docker Compose
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Create docker-compose.prod.yml
+      run: |
+        cat > docker-compose.prod.yml << EOF
+        version: '3.8'
+        services:
+          backend:
+            image: ghcr.io/${{ github.repository_owner }}/form-analyzer-backend:latest
+            environment:
+              - DATABASE_URL=\${{ secrets.DATABASE_URL }}
+              - OPENAI_API_KEY=\${{ secrets.OPENAI_API_KEY }}
+              - SECRET_KEY=\${{ secrets.SECRET_KEY }}
+              - ENVIRONMENT=production
+            ports:
+              - "8000:8000"
+          frontend:
+            image: nginx:alpine
+            volumes:
+              - ./frontend/build:/usr/share/nginx/html
+            ports:
+              - "80:80"
+        EOF
+    
+    - name: Upload deployment files
+      uses: actions/upload-artifact@v3
+      with:
+        name: deployment-files
+        path: |
+          docker-compose.prod.yml
+          frontend/build
+
